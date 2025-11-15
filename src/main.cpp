@@ -49,7 +49,9 @@
 #include <X11/Xlib.h>
 #include <X11/extensions/Xfixes.h>
 
+extern "C" {
 #include <xdo.h>
+}
 
 #include <stdio.h>
 #include <string>
@@ -196,8 +198,8 @@ public:
 
 	void RunMainLoop();
 	bool HandleInput();
-    void zoom_in();
-    void zoom_out();
+	void zoom_in();
+	void zoom_out();
 	void ProcessVREvent( const vr::VREvent_t & event );
 	void RenderFrame();
 
@@ -1383,7 +1385,7 @@ bool CMainApplication::HandleInput()
 {
 	SDL_Event sdlEvent;
 	bool bRet = false;
-    zoom_resize = false;
+	zoom_resize = false;
 	int64_t video_width = 0;
 	int64_t video_height = 0;
 	bool mpv_quit = false;
@@ -1406,11 +1408,11 @@ bool CMainApplication::HandleInput()
 			}
 			if( sdlEvent.key.keysym.sym == SDLK_q )
 			{
-                zoom_in();
+                	zoom_in();
 			}
 			if( sdlEvent.key.keysym.sym == SDLK_e )
 			{
-                zoom_out();
+                	zoom_out();
 			}
 			if(mpv_file && sdlEvent.key.keysym.sym == SDLK_LEFT)
 			{
