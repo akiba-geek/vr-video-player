@@ -69,10 +69,17 @@ extern "C" {
 #include <thread>
 #include <mutex>
 #include <condition_variable>
+#include <sys/time.h>
 
 #ifndef _countof
 #define _countof(x) (sizeof(x)/sizeof((x)[0]))
 #endif
+
+// Verbose logging macros
+#define LOG_FUNC() dprintf("[%s:%d] %s()\n", __FILE__, __LINE__, __FUNCTION__)
+#define LOG_MSG(fmt, ...) dprintf("[%s:%d] " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__)
+#define LOG_VAR(name, fmt, val) dprintf("[%s:%d] %s = " fmt "\n", __FILE__, __LINE__, name, val)
+#define LOG_ERR(fmt, ...) fprintf(stderr, "[ERROR %s:%d] " fmt "\n", __FILE__, __LINE__, ##__VA_ARGS__)
 
 // Not in public headers in older version of openvr.
 namespace vr
@@ -253,6 +260,7 @@ private:
 
 private: // SDL bookkeeping
 	SDL_Window *m_pCompanionWindow;
+	SDL_Window *m_pMpvWindow;
 	uint32_t m_nCompanionWindowWidth;
 	uint32_t m_nCompanionWindowHeight;
 
@@ -362,7 +370,9 @@ private: // X compositor
 	bool focused_window_changed = true;
 	bool focused_window_set = false;
 	const char *mpv_file = nullptr;
-	const char *mpv_profile = "gpu-hq";
+	const char *mpv_profile = nullptr;
+	bool mpv_profile_set = false;
+	bool mpv_debug = false;
 	Mpv mpv;
 	std::mutex mpv_render_update_mutex;
 	std::condition_variable mpv_render_update_condition;
@@ -400,6 +410,8 @@ private: // X compositor
 	bool cursor_wrap = true;
 	bool free_camera = false;
 	bool reduce_flicker = false;
+	float reduce_flicker_amount = 0.0005f;
+	float reduce_flicker_speed = 1.0f;
 	bool use_system_mpv_config = false;
 	double reduce_flicker_counter = 0.0;
 
@@ -501,21 +513,33 @@ bool GetDigitalActionState(vr::VRActionHandle_t action, vr::VRInputValueHandle_t
 // Purpose: Outputs a set of optional arguments to debugging output, using
 //          the printf format setting specified in fmt*.
 //-----------------------------------------------------------------------------
+static void get_timestamp(char *buf, size_t buf_size) {
+	struct timeval tv;
+	gettimeofday(&tv, NULL);
+	struct tm *tm_info = localtime(&tv.tv_sec);
+	snprintf(buf, buf_size, "%02d:%02d:%02d.%03ld",
+		tm_info->tm_hour, tm_info->tm_min, tm_info->tm_sec, tv.tv_usec / 1000);
+}
+
 void dprintf( const char *fmt, ... )
 {
 	va_list args;
 	char buffer[ 2048 ];
+	char timestamp[ 32 ];
 
 	va_start( args, fmt );
 	vsnprintf( buffer, sizeof(buffer), fmt, args );
 	va_end( args );
 
-	if ( g_bPrintf )
-		printf( "%s", buffer );
+	if ( g_bPrintf ) {
+		get_timestamp(timestamp, sizeof(timestamp));
+		printf( "[%s] %s", timestamp, buffer );
+		fflush(stdout);
+	}
 }
 
 static void usage() {
-	fprintf(stderr, "usage: vr-video-player [--sphere|--sphere360|--flat|--plane] [--left-right|--right-left] [--stretch|--no-stretch] [--zoom zoom-level] [--cursor-scale scale] [--cursor-wrap|--no-cursor-wrap] [--follow-focused|--video video|<window_id>] [--use-system-mpv-config] [--mpv-profile <profile>] [--free-camera] [--no-free-camera] [--reduce-flicker] [--overlay] [--overlay-key <key>] [--overlay-mouse|--no-overlay-mouse] [--overlay-width <width>]\n");
+	fprintf(stderr, "usage: vr-video-player [--sphere|--sphere360|--flat|--plane] [--left-right|--right-left] [--stretch|--no-stretch] [--zoom zoom-level] [--cursor-scale scale] [--cursor-wrap|--no-cursor-wrap] [--follow-focused|--video video|<window_id>] [--use-system-mpv-config] [--mpv-profile <profile>] [--mpv-debug] [--free-camera] [--no-free-camera] [--reduce-flicker] [--reduce-flicker-amount amount] [--reduce-flicker-speed speed] [--overlay] [--overlay-key <key>] [--overlay-mouse|--no-overlay-mouse] [--overlay-width <width>]\n");
     fprintf(stderr, "\n");
 	fprintf(stderr, "OPTIONS\n");
     fprintf(stderr, "  --sphere                  View the window as a stereoscopic 180 degrees screen (half sphere). The view will be attached to your head in vr. This is recommended for 180 degrees videos. This is the default value\n");
@@ -531,12 +555,15 @@ static void usage() {
     fprintf(stderr, "  --cursor-wrap             If this option is set, then the cursor position in the vr view will wrap around when it reached the center of the window (i.e when it reaches the edge of one side of the stereoscopic view). This option is only valid for stereoscopic view (flat and sphere modes)\n");
     fprintf(stderr, "  --no-cursor-wrap          If this option is set, then the cursor position in the vr view will match the the real cursor position inside the window\n");
 	fprintf(stderr, "  --reduce-flicker          A hack to reduce flickering in low resolution text when the headset is not moving by moving the window around quickly by a few pixels\n");
+	fprintf(stderr, "  --reduce-flicker-amount   Jitter amount (radians) used by --reduce-flicker. Defaults to 0.0005\n");
+	fprintf(stderr, "  --reduce-flicker-speed    Jitter speed (radians per frame) used by --reduce-flicker. Defaults to 1.0\n");
 	fprintf(stderr, "  --free-camera             If this option is set, then the camera wont follow your position. This option is enabled unless --sphere or --sphere360 options are used\n");
 	fprintf(stderr, "  --no-free-camera          If this option is set, then the camera will follow your position. This option is enabled when --sphere or --sphere360 options are used\n");
     fprintf(stderr, "  --follow-focused          If this option is set, then the selected window will be the focused window. vr-video-player will automatically update when the focused window changes. Either this option, --video or window_id should be used\n");
 	fprintf(stderr, "  --video <video>           Select the video to play (using mpv). Either this option, --follow-focused or window_id should be used\n");
 	fprintf(stderr, "  --use-system-mpv-config   Use system (~/.config/mpv/mpv.conf) mpv config. Disabled by default\n");
-	fprintf(stderr, "  --mpv-profile <profile>   Which mpv profile to use. Only applicable when using --video option. Optional, defaults to \"gpu-hq\"\n");
+	fprintf(stderr, "  --mpv-profile <profile>   Which mpv profile to use. Only applicable when using --video option. Optional, defaults to \"gpu-hq\" unless --use-system-mpv-config is set\n");
+	fprintf(stderr, "  --mpv-debug               Enable verbose libmpv logging\n");
 	fprintf(stderr, "  --overlay                 Run as an OpenVR overlay rather than a standalone application.\n");
 	fprintf(stderr, "  --overlay-key <key>       Name used to identify the OpenVR overlay. Defaults to \"vr-video-player\".\n");
 	fprintf(stderr, "  --overlay-mouse           Enable the translation of VR events into mouse events when running as an overlay. This is the default value.\n");
@@ -590,6 +617,7 @@ static void get_config_values(const Config &config, ProjectionMode projection_mo
 //-----------------------------------------------------------------------------
 CMainApplication::CMainApplication( int argc, char *argv[] )
 	: m_pCompanionWindow(NULL)
+	, m_pMpvWindow(NULL)
 	, m_pContext(NULL)
 	, m_pMpvContext(NULL)
 	, m_nCompanionWindowWidth( 800 )
@@ -720,7 +748,10 @@ CMainApplication::CMainApplication( int argc, char *argv[] )
 			use_system_mpv_config = true;
 		} else if(strcmp(argv[i], "--mpv-profile") == 0 && i < argc - 1) {
 			mpv_profile = argv[i + 1];
+			mpv_profile_set = true;
 			++i;
+		} else if(strcmp(argv[i], "--mpv-debug") == 0) {
+			mpv_debug = true;
 		} else if(strcmp(argv[i], "--free-camera") == 0) {
 			free_camera = true;
 			free_camera_set = true;
@@ -729,6 +760,20 @@ CMainApplication::CMainApplication( int argc, char *argv[] )
 			free_camera_set = true;
 		} else if(strcmp(argv[i], "--reduce-flicker") == 0) {
 			reduce_flicker = true;
+		} else if(strcmp(argv[i], "--reduce-flicker-amount") == 0 && i < argc - 1) {
+			reduce_flicker_amount = atof(argv[i + 1]);
+			if(reduce_flicker_amount < 0.0f) {
+				fprintf(stderr, "Error: --reduce-flicker-amount must be >= 0\n");
+				exit(1);
+			}
+			++i;
+		} else if(strcmp(argv[i], "--reduce-flicker-speed") == 0 && i < argc - 1) {
+			reduce_flicker_speed = atof(argv[i + 1]);
+			if(reduce_flicker_speed <= 0.0f) {
+				fprintf(stderr, "Error: --reduce-flicker-speed must be > 0\n");
+				exit(1);
+			}
+			++i;
 		} else if(strcmp(argv[i], "--overlay") == 0) {
 			overlay_mode = true;
 		} else if(strcmp(argv[i], "--overlay-key") == 0 && i < argc - 1) {
@@ -764,6 +809,11 @@ CMainApplication::CMainApplication( int argc, char *argv[] )
 	if(src_window_id == None && !follow_focused && !mpv_file) {
 		fprintf(stderr, "Missing required window_id, --follow-focused or --video option\n");
 		usage();
+	}
+
+	if(!mpv_profile_set) {
+		if(!use_system_mpv_config)
+			mpv_profile = "gpu-hq";
 	}
 
 	if(!free_camera_set) {
@@ -888,44 +938,62 @@ static void grabkeys(Display *display) {
 //-----------------------------------------------------------------------------
 bool CMainApplication::BInit()
 {
+	LOG_FUNC();
+	LOG_MSG("=== INITIALIZATION STARTING ===");
+
+	LOG_MSG("Opening X11 display...");
 	x_display = XOpenDisplay(nullptr);
 	if (!x_display)
 	{
-		printf("Failed to open x display\n");
+		LOG_ERR("Failed to open x display");
 		return false;
 	}
+	LOG_MSG("X11 display opened successfully");
 
 	XSetErrorHandler(xerror);
+	LOG_MSG("X11 error handler set");
 
+	LOG_MSG("Getting _NET_ACTIVE_WINDOW atom...");
 	net_active_window_atom = XInternAtom(x_display, "_NET_ACTIVE_WINDOW", False);
 	if(!net_active_window_atom) {
-		fprintf(stderr, "Failed to get _NET_ACTIVE_WINDOW atom\n");
+		LOG_ERR("Failed to get _NET_ACTIVE_WINDOW atom");
 		return false;
 	}
+	LOG_MSG("Got _NET_ACTIVE_WINDOW atom: %lu", (unsigned long)net_active_window_atom);
 
+	LOG_MSG("Checking XFixes extension...");
 	if(!XFixesQueryExtension(x_display, &x_fixes_event_base, &x_fixes_error_base)) {
-		fprintf(stderr, "Your x11 server is missing the xfixes extension\n");
+		LOG_ERR("Your x11 server is missing the xfixes extension");
 		return false;
 	}
+	LOG_MSG("XFixes extension found (event_base=%d, error_base=%d)", x_fixes_event_base, x_fixes_error_base);
 
+	LOG_MSG("Grabbing hotkeys...");
 	grabkeys(x_display);
 
-	if(follow_focused)
+	if(follow_focused) {
+		LOG_MSG("follow_focused mode: selecting PropertyChangeMask on root window");
 		XSelectInput(x_display, DefaultRootWindow(x_display), PropertyChangeMask);
+	}
 
 	Bool sup = False;
 	XkbSetDetectableAutoRepeat(x_display, True, &sup);
+	LOG_MSG("XkbSetDetectableAutoRepeat: supported=%d", sup);
 
+	LOG_MSG("Initializing SDL (VIDEO | TIMER | JOYSTICK)...");
 	if ( SDL_Init( SDL_INIT_VIDEO | SDL_INIT_TIMER | SDL_INIT_JOYSTICK ) < 0 )
 	{
-		printf("%s - SDL could not initialize! SDL Error: %s\n", __FUNCTION__, SDL_GetError());
+		LOG_ERR("SDL could not initialize! SDL Error: %s", SDL_GetError());
 		return false;
 	}
+	LOG_MSG("SDL initialized successfully");
 
 	// Loading the SteamVR Runtime
+	LOG_MSG("Initializing OpenVR/SteamVR runtime...");
 	vr::EVRInitError eError = vr::VRInitError_None;
 
 	vr::EVRApplicationType appType = overlay_mode ? vr::VRApplication_Overlay : vr::VRApplication_Scene;
+	LOG_MSG("VR application type: %s", overlay_mode ? "Overlay" : "Scene");
 	m_pHMD = vr::VR_Init( &eError, appType );
 
 	if ( eError != vr::VRInitError_None )
@@ -933,11 +1001,14 @@ bool CMainApplication::BInit()
 		m_pHMD = NULL;
 		char buf[1024];
 		snprintf( buf, sizeof( buf ), "Unable to init VR runtime: %s", vr::VR_GetVRInitErrorAsEnglishDescription( eError ) );
+		LOG_ERR("VR_Init failed: %s", buf);
 		SDL_ShowSimpleMessageBox( SDL_MESSAGEBOX_ERROR, "VR_Init Failed", buf, NULL );
 		return false;
 	}
+	LOG_MSG("OpenVR initialized successfully, HMD handle: %p", (void*)m_pHMD);
 
 	auto standing_pos = m_pHMD->GetSeatedZeroPoseToStandingAbsoluteTrackingPose();
+	LOG_MSG("Standing position offset: (%.2f, %.2f, %.2f)", standing_pos.m[0][3], standing_pos.m[1][3], standing_pos.m[2][3]);
 	if(!config_exists)
 		hmd_pos += glm::vec3(standing_pos.m[0][3], standing_pos.m[1][3], standing_pos.m[2][3]);
 
@@ -949,6 +1020,7 @@ bool CMainApplication::BInit()
 	else
 		unWindowFlags |= SDL_WINDOW_HIDDEN;
 
+	LOG_MSG("Setting up OpenGL 3.2 Core context...");
 	SDL_GL_SetAttribute( SDL_GL_CONTEXT_MAJOR_VERSION, 3 );
 	SDL_GL_SetAttribute( SDL_GL_CONTEXT_MINOR_VERSION, 2 );
 	//SDL_GL_SetAttribute( SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_COMPATIBILITY );
@@ -957,96 +1029,149 @@ bool CMainApplication::BInit()
 	SDL_GL_SetAttribute( SDL_GL_MULTISAMPLEBUFFERS, 0 );
 	SDL_GL_SetAttribute( SDL_GL_MULTISAMPLESAMPLES, 0 );
 	SDL_GL_SetAttribute( SDL_GL_SHARE_WITH_CURRENT_CONTEXT, 1 );
-	if( m_bDebugOpenGL )
+	if( m_bDebugOpenGL ) {
+		LOG_MSG("Debug OpenGL enabled");
 		SDL_GL_SetAttribute( SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_DEBUG_FLAG );
+	}
 
 	// Needed for mpv
 	SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "no");
 
+	LOG_MSG("Creating SDL window (%dx%d)...", m_nCompanionWindowWidth, m_nCompanionWindowHeight);
 	m_pCompanionWindow = SDL_CreateWindow( "vr-video-player", nWindowPosX, nWindowPosY, m_nCompanionWindowWidth, m_nCompanionWindowHeight, unWindowFlags );
 	if (m_pCompanionWindow == NULL)
 	{
-		printf( "%s - Window could not be created! SDL Error: %s\n", __FUNCTION__, SDL_GetError() );
+		LOG_ERR("Window could not be created! SDL Error: %s", SDL_GetError());
 		return false;
 	}
+	LOG_MSG("SDL window created successfully");
 
+	LOG_MSG("Creating main OpenGL context...");
 	m_pContext = SDL_GL_CreateContext(m_pCompanionWindow);
 	if (m_pContext == NULL)
 	{
-		printf( "%s - OpenGL context could not be created! SDL Error: %s\n", __FUNCTION__, SDL_GetError() );
+		LOG_ERR("OpenGL context could not be created! SDL Error: %s", SDL_GetError());
+		return false;
+	}
+	LOG_MSG("Main OpenGL context created: %p", m_pContext);
+
+	LOG_MSG("Making main context current...");
+	if(SDL_GL_MakeCurrent(m_pCompanionWindow, m_pContext) < 0) {
+		LOG_ERR("Failed to make opengl context current, error: %s", SDL_GetError());
 		return false;
 	}
 
 	if(mpv_file) {
-		m_pMpvContext = SDL_GL_CreateContext(m_pCompanionWindow);
+		LOG_MSG("Creating MPV SDL window...");
+		m_pMpvWindow = SDL_CreateWindow("vr-video-player-mpv", 0, 0, 1, 1, SDL_WINDOW_OPENGL | SDL_WINDOW_HIDDEN);
+		if (m_pMpvWindow == NULL)
+		{
+			LOG_ERR("MPV SDL window could not be created! SDL Error: %s", SDL_GetError());
+			return false;
+		}
+		LOG_MSG("MPV SDL window created: %p", m_pMpvWindow);
+
+		LOG_MSG("Creating MPV OpenGL context...");
+		m_pMpvContext = SDL_GL_CreateContext(m_pMpvWindow);
 		if (m_pMpvContext == NULL)
 		{
-			printf( "%s - OpenGL context could not be created! SDL Error: %s\n", __FUNCTION__, SDL_GetError() );
+			LOG_ERR("MPV OpenGL context could not be created! SDL Error: %s", SDL_GetError());
+			return false;
+		}
+		LOG_MSG("MPV OpenGL context created: %p", m_pMpvContext);
+		LOG_MSG("Restoring main OpenGL context...");
+		if(SDL_GL_MakeCurrent(m_pCompanionWindow, m_pContext) < 0) {
+			LOG_ERR("Failed to restore main OpenGL context: %s", SDL_GetError());
 			return false;
 		}
 	}
 
-	if(SDL_GL_MakeCurrent(m_pCompanionWindow, m_pContext) < 0) {
-		fprintf(stderr, "Failed to make opengl context current, error: %s\n", SDL_GetError());
-		return false;
-	}
-
+	LOG_MSG("Initializing GLEW...");
 	glewExperimental = GL_TRUE;
 	GLenum nGlewError = glewInit();
 	if (nGlewError != GLEW_OK)
 	{
-		printf( "%s - Error initializing GLEW! %s\n", __FUNCTION__, glewGetErrorString( nGlewError ) );
+		LOG_ERR("Error initializing GLEW! %s", glewGetErrorString( nGlewError ));
 		return false;
 	}
 	glGetError(); // to clear the error caused deep in GLEW
+	LOG_MSG("GLEW initialized successfully");
+	LOG_MSG("OpenGL version: %s", glGetString(GL_VERSION));
+	LOG_MSG("OpenGL renderer: %s", glGetString(GL_RENDERER));
 
 	if ( SDL_GL_SetSwapInterval( m_bVblank ? 1 : 0 ) < 0 )
 	{
-		printf( "%s - Warning: Unable to set VSync! SDL Error: %s\n", __FUNCTION__, SDL_GetError() );
+		LOG_ERR("Warning: Unable to set VSync! SDL Error: %s", SDL_GetError());
 		return false;
 	}
+	LOG_MSG("VSync set to: %d", m_bVblank ? 1 : 0);
 
 	// cube array
+	LOG_MSG("Setting up scene parameters...");
  	m_iSceneVolumeWidth = m_iSceneVolumeInit;
  	m_iSceneVolumeHeight = m_iSceneVolumeInit;
  	m_iSceneVolumeDepth = m_iSceneVolumeInit;
- 		
+
  	m_fScale = 1.0f;
  	m_fScaleSpacing = 2.0f;
- 
+
  	m_fNearClip = 0.01f;
  	m_fFarClip = 30.0f;
- 
+
  	m_uiVertcount = 0;
- 
+
 // 		m_MillisecondsTimer.start(1, this);
 // 		m_SecondsTimer.start(1000, this);
-	
+
+	LOG_MSG("Calling BInitGL()...");
 	if (!BInitGL())
 	{
-		printf("%s - Unable to initialize OpenGL!\n", __FUNCTION__);
+		LOG_ERR("Unable to initialize OpenGL!");
 		return false;
 	}
+	LOG_MSG("BInitGL() completed successfully");
 
-        if (overlay_mode) {
-                if (!BInitOverlay()) {
-                        printf("%s - Failed to initialize VR Overlay!\n", __FUNCTION__);
-                        return false;
-                }
-        }
-        else if (!BInitCompositor())
-	{
-		printf("%s - Failed to initialize VR Compositor!\n", __FUNCTION__);
-		return false;
+	if (overlay_mode) {
+		LOG_MSG("Calling BInitOverlay()...");
+		if (!BInitOverlay()) {
+			LOG_ERR("Failed to initialize VR Overlay!");
+			return false;
+		}
+		LOG_MSG("BInitOverlay() completed successfully");
+	}
+	else {
+		LOG_MSG("Calling BInitCompositor()...");
+		if (!BInitCompositor()) {
+			LOG_ERR("Failed to initialize VR Compositor!");
+			return false;
+		}
+		LOG_MSG("BInitCompositor() completed successfully");
 	}
 
 	if(mpv_file) {
+		const char *profile_label = mpv_profile ? mpv_profile : "(none)";
+		if(mpv_debug) {
+			fprintf(stderr, "mpv: starting (file=%s, profile=%s, use_config=%d)\n",
+				mpv_file, profile_label, use_system_mpv_config ? 1 : 0);
+		}
 		mpv_thread = std::thread([&]{
+			mpv.set_debug(mpv_debug);
 			set_current_context(m_pMpvContext);
-			if(!mpv.create(use_system_mpv_config, mpv_profile))
+			if(mpv_debug)
+				fprintf(stderr, "mpv: create begin\n");
+			if(!mpv.create(use_system_mpv_config, mpv_profile)) {
+				fprintf(stderr, "mpv: create failed\n");
 				return;
+			}
 
-			mpv.load_file(mpv_file);
+			if(mpv_debug)
+				fprintf(stderr, "mpv: create ok, loadfile begin\n");
+			if(!mpv.load_file(mpv_file)) {
+				fprintf(stderr, "mpv: loadfile failed\n");
+				return;
+			}
+			if(mpv_debug)
+				fprintf(stderr, "mpv: loadfile ok\n");
 			set_current_context(NULL);
 
 			while(running) {
@@ -1066,7 +1191,11 @@ bool CMainApplication::BInit()
 							break;
 
 						set_current_context(m_pMpvContext);
-						mpvBuffers->swap_buffer();
+						uint64_t render_flags = mpv.render_update();
+						if(render_flags == 0) {
+							set_current_context(NULL);
+							continue;
+						}
 						GLuint current_frame_buffer_id = mpvBuffers->get_renderFramebufferId();
 						
 						//glBindFramebuffer( GL_FRAMEBUFFER, mpvDesc.m_nRenderFramebufferId );
@@ -1080,10 +1209,13 @@ bool CMainApplication::BInit()
 
 						//mpv.draw(mpvDesc.m_nRenderFramebufferId, mpv_video_width, mpv_video_height);
 						mpv.draw(current_frame_buffer_id, mpv_video_width, mpv_video_height);
+						// Sync to ensure the rendered frame is visible to the shared context.
+						glFinish();
 
 						glBindVertexArray( 0 );
 						glUseProgram( 0 );
 						glBindFramebuffer( GL_FRAMEBUFFER, 0 );
+						mpvBuffers->swap_buffer();
 						
 						set_current_context(NULL);
 					}
@@ -1110,24 +1242,29 @@ bool CMainApplication::BInit()
 		});
 	}
 
+	LOG_MSG("Looking for OpenVR action manifest...");
 	char action_manifest_path[PATH_MAX];
 	realpath("config/hellovr_actions.json", action_manifest_path);
 	if(access(action_manifest_path, F_OK) == -1) {
+		LOG_MSG("Not found at config/hellovr_actions.json, trying system path...");
 		strcpy(action_manifest_path, "/usr/share/vr-video-player/hellovr_actions.json");
 		if(access(action_manifest_path, F_OK) == -1) {
-			fprintf(stderr, "Unable to find hellovr_action.json!\n");
+			LOG_ERR("Unable to find hellovr_action.json!");
 			return false;
 		}
 	}
 
-	fprintf(stderr, "Using openvr config file: %s\n", action_manifest_path);
+	LOG_MSG("Using openvr config file: %s", action_manifest_path);
 
 	if (!overlay_mode) {
+		LOG_MSG("Setting up VR input actions...");
 		vr::VRInput()->SetActionManifestPath(action_manifest_path);
 		vr::VRInput()->GetActionHandle( "/actions/demo/in/HideCubes", &m_actionHideCubes );
 		vr::VRInput()->GetActionSetHandle( "/actions/demo", &m_actionsetDemo );
+		LOG_MSG("VR input actions configured");
 	}
 
+	LOG_MSG("=== INITIALIZATION COMPLETE ===");
 	return true;
 }
 
@@ -1333,6 +1470,11 @@ void CMainApplication::Shutdown()
 		SDL_DestroyWindow(m_pCompanionWindow);
 		m_pCompanionWindow = NULL;
 	}
+	if( m_pMpvWindow )
+	{
+		SDL_DestroyWindow(m_pMpvWindow);
+		m_pMpvWindow = NULL;
+	}
 
 	SDL_Quit();
 
@@ -1394,36 +1536,45 @@ bool CMainApplication::HandleInput()
 	{
 		if ( sdlEvent.type == SDL_QUIT )
 		{
+			LOG_MSG("SDL_QUIT event received");
 			bRet = true;
 		}
 		else if ( sdlEvent.type == SDL_KEYDOWN )
 		{
+			LOG_MSG("Key pressed: %d (%s)", sdlEvent.key.keysym.sym, SDL_GetKeyName(sdlEvent.key.keysym.sym));
 			if( sdlEvent.key.keysym.sym == SDLK_w )
 			{
+				LOG_MSG("Reset rotation requested (W key)");
 				m_bResetRotation = true;
 			}
 			if( sdlEvent.key.keysym.sym == SDLK_ESCAPE )
 			{
+				LOG_MSG("Escape pressed, quitting");
 				bRet = true;
 			}
 			if( sdlEvent.key.keysym.sym == SDLK_q )
 			{
-                	zoom_in();
+				LOG_MSG("Zoom in (Q key)");
+				zoom_in();
 			}
 			if( sdlEvent.key.keysym.sym == SDLK_e )
 			{
-                	zoom_out();
+				LOG_MSG("Zoom out (E key)");
+				zoom_out();
 			}
 			if(mpv_file && sdlEvent.key.keysym.sym == SDLK_LEFT)
 			{
+				LOG_MSG("MPV seek backwards 5 seconds");
 				mpv.seek(-5.0); // Seek backwards 5 seconds
 			}
 			if(mpv_file && sdlEvent.key.keysym.sym == SDLK_RIGHT)
 			{
+				LOG_MSG("MPV seek forwards 5 seconds");
 				mpv.seek(5.0); // Seek forwards 5 seconds
 			}
 			if(mpv_file && sdlEvent.key.keysym.sym == SDLK_SPACE)
 			{
+				LOG_MSG("MPV toggle pause");
 				mpv.toggle_pause();
 			}
 		}
@@ -1444,41 +1595,50 @@ bool CMainApplication::HandleInput()
 
 		// TODO: Allow video resize to update texture size
 		if(video_width > 0 && video_height > 0 && video_width != mpv_video_width && video_height != mpv_video_height && !mpv_video_loaded && !mpv_loaded_in_thread) {
+			LOG_MSG("MPV video loaded: %ldx%ld", video_width, video_height);
 			mpv_video_width = video_width;
 			mpv_video_height = video_height;
 			pixmap_texture_width = mpv_video_width;
 			pixmap_texture_height = mpv_video_height;
 			mpv_video_loaded = true;
+			LOG_MSG("Calling SetupScene() for MPV video...");
 			SetupScene();
+			LOG_MSG("SetupScene() completed");
 		}
 	}
 
 	XEvent xev;
-	
-    if(XCheckTypedEvent(x_display, MappingNotify, &xev)) {
+
+	if(XCheckTypedEvent(x_display, MappingNotify, &xev)) {
 		XMappingEvent *mapping_ev = &xev.xmapping;
 		XRefreshKeyboardMapping(mapping_ev);
 		if(mapping_ev->request == MappingKeyboard) {
-			fprintf(stderr, "Update keyboard mapping!\n");
+			LOG_MSG("Keyboard mapping changed, re-grabbing keys");
 			grabkeys(x_display);
 		}
 	}
-	
-    if (XCheckTypedEvent(x_display, KeyPress, &xev) && (xev.xkey.state & Mod1Mask)) {
-	    KeySym keysym = XLookupKeysym(&xev.xkey, 0);
-        if(keysym == XK_F1)
-    		m_bResetRotation = true;
-        else if(keysym == XK_q)
-            zoom_in();
-        else if(keysym == XK_e)
-            zoom_out();
+
+	if (XCheckTypedEvent(x_display, KeyPress, &xev) && (xev.xkey.state & Mod1Mask)) {
+		KeySym keysym = XLookupKeysym(&xev.xkey, 0);
+		if(keysym == XK_F1) {
+			LOG_MSG("Alt+F1: Reset rotation");
+			m_bResetRotation = true;
+		}
+		else if(keysym == XK_q) {
+			LOG_MSG("Alt+Q: Zoom in");
+			zoom_in();
+		}
+		else if(keysym == XK_e) {
+			LOG_MSG("Alt+E: Zoom out");
+			zoom_out();
+		}
 	}
 
 	if(follow_focused && ((XCheckTypedWindowEvent(x_display, DefaultRootWindow(x_display), PropertyNotify, &xev) && xev.xproperty.atom == net_active_window_atom) || !focused_window_set)) {
 		focused_window_set = true;
 		Window focused_window = get_focused_window();
 		if(focused_window && focused_window != src_window_id) {
-			fprintf(stderr, "Window focus changed to window %ld\n", focused_window);
+			LOG_MSG("Window focus changed: %ld -> %ld", src_window_id, focused_window);
 			src_window_id = focused_window;
 			focused_window_changed = true;
 		}
@@ -1626,39 +1786,63 @@ bool CMainApplication::HandleInput()
 //-----------------------------------------------------------------------------
 void CMainApplication::RunMainLoop()
 {
+	LOG_FUNC();
+	LOG_MSG("=== MAIN LOOP STARTING ===");
+
 	SDL_StartTextInput();
+	LOG_MSG("SDL text input started");
 
 	SDL_Joystick *controller = SDL_JoystickOpen(0);
 	if (!controller)
-		fprintf(stderr, "Could not open gamecontroller: %s\n", SDL_GetError());
+		LOG_MSG("No gamecontroller found: %s", SDL_GetError());
+	else
+		LOG_MSG("Gamecontroller opened successfully");
 
+	unsigned long frame_count = 0;
+	LOG_MSG("Entering main loop...");
 
 	while ( !bQuit )
 	{
 		set_current_context(m_pContext);
 		bQuit = HandleInput();
 
-		if(bQuitSignal)
+		if(bQuitSignal) {
+			LOG_MSG("Quit signal received");
 			bQuit = true;
+		}
 
 		if(bQuit) {
+			LOG_MSG("Quit requested, stopping...");
 			running = false;
 			set_render_update();
 		}
 
 		RenderFrame();
 		set_current_context(NULL);
+
+		frame_count++;
+		if (frame_count % 1000 == 0) {
+			LOG_MSG("Frame %lu rendered", frame_count);
+		}
 	}
 
-	if(mpv_thread.joinable())
+	LOG_MSG("Main loop exited after %lu frames", frame_count);
+
+	if(mpv_thread.joinable()) {
+		LOG_MSG("Waiting for MPV thread to join...");
 		mpv_thread.join();
+		LOG_MSG("MPV thread joined");
+	}
 
 	set_current_context(m_pContext);
 
-	if (controller)
+	if (controller) {
+		LOG_MSG("Closing gamecontroller...");
 		SDL_JoystickClose(controller);
+	}
 
 	SDL_StopTextInput();
+	LOG_MSG("=== MAIN LOOP ENDED ===");
 }
 
 
@@ -2630,7 +2814,22 @@ bool CMainApplication::CreateFrameBuffer( int nWidth, int nHeight, FramebufferDe
 
 void CMainApplication::set_current_context(SDL_GLContext context) {
 	std::lock_guard<std::mutex> lock(context_mutex);
-	SDL_GL_MakeCurrent(m_pCompanionWindow, context);
+	if(context == NULL) {
+		if(SDL_GL_MakeCurrent(m_pCompanionWindow, NULL) < 0) {
+			if(m_pMpvWindow == NULL || SDL_GL_MakeCurrent(m_pMpvWindow, NULL) < 0) {
+				LOG_ERR("Failed to release OpenGL context: %s", SDL_GetError());
+			}
+		}
+		return;
+	}
+
+	SDL_Window *window = m_pCompanionWindow;
+	if(context == m_pMpvContext && m_pMpvWindow)
+		window = m_pMpvWindow;
+
+	if(SDL_GL_MakeCurrent(window, context) < 0) {
+		LOG_ERR("Failed to make OpenGL context current (%p): %s", (void*)context, SDL_GetError());
+	}
 }
 
 bool CMainApplication::take_render_update() {
@@ -3132,9 +3331,9 @@ glm::mat4 CMainApplication::GetCurrentViewProjectionMatrix( vr::Hmd_Eye nEye )
 	glm::mat4 hmd_pose = m_mat4HMDPose;
 	hmd_pose = glm::translate(hmd_pose, hmd_pos);
 	if(reduce_flicker) {
-		hmd_pose = glm::rotate(hmd_pose, (float)(cos(reduce_flicker_counter)*0.0005), glm::vec3(0.0f, 1.0f, 0.0f));
-		hmd_pose = glm::rotate(hmd_pose, (float)(sin(reduce_flicker_counter)*0.0005), glm::vec3(1.0f, 0.0f, 0.0f));
-		reduce_flicker_counter += 1.0;
+		hmd_pose = glm::rotate(hmd_pose, (float)(cos(reduce_flicker_counter) * reduce_flicker_amount), glm::vec3(0.0f, 1.0f, 0.0f));
+		hmd_pose = glm::rotate(hmd_pose, (float)(sin(reduce_flicker_counter) * reduce_flicker_amount), glm::vec3(1.0f, 0.0f, 0.0f));
+		reduce_flicker_counter += reduce_flicker_speed;
 	}
 	hmd_pose = hmd_pose * mat4_cast(m_reset_rotation);
 	if( nEye == vr::Eye_Left )

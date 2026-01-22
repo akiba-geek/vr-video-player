@@ -20,6 +20,8 @@ public:
     void seek(double seconds);
     void toggle_pause();
     void draw(unsigned int framebuffer_id, int width, int height);
+    uint64_t render_update();
+    void set_debug(bool enabled);
 
     bool created = false;
     uint32_t wakeup_on_mpv_render_update = -1;
